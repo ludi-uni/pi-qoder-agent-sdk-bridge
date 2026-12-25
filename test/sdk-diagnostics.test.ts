@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import {
+import qoderBridgeExtension, {
   __setBridgeInternals,
   SDK_ERROR_CODE,
   streamQoder,
@@ -85,6 +85,8 @@ test("shared-daemon queries use a supported permission mode and deny SDK approva
     assert.equal(params.options?.permissionMode, "default");
     assert.deepEqual(params.options?.tools, []);
     assert.ok(params.options?.disallowedTools?.includes("Bash"));
+    // Registered by Worker 1.2.0 even with tools: [].
+    assert.ok(params.options?.disallowedTools?.includes("ImageUnderstand"));
     assert.equal(params.options?.persistSession, false);
     const deny = params.options?.canUseTool;
     assert.ok(deny);
@@ -108,20 +110,115 @@ test("shared-daemon queries use a supported permission mode and deny SDK approva
   } finally { __setBridgeInternals({}); }
 });
 
-test("daemon configuration conflicts fail without retry, tool emission or credential disclosure", async () => {
-  const secret = "DAEMON_PAT_SECRET_9";
-  let calls = 0;
-  const error = new Error(`daemon configuration conflict api_key=${secret}`);
-  error.name = "DaemonConfigurationConflictError";
-  __setBridgeInternals({ queryFactory: () => { calls++; throw error; } });
+// --- credential-bound daemons (SDK 1.0.63 ignores query auth on a ready default daemon) ---
+
+function fakeDaemonRuntime(start?: () => Promise<void>) {
+  const started: Array<{ options: Record<string, unknown>; daemon: { state: string } }> = [];
+  const queries: Array<Record<string, unknown>> = [];
+  return {
+    started, queries,
+    runtime: {
+      start: async (options: unknown) => {
+        const entry = { options: options as Record<string, unknown>, daemon: { state: "ready" } };
+        started.push(entry);
+        await start?.();
+        return entry.daemon as never;
+      },
+      query: (params: { options?: unknown }) => {
+        queries.push(params.options as Record<string, unknown>);
+        return fakeQuery([assistantText("ok"), resultMessage()]);
+      },
+    },
+  };
+}
+
+test("each credential is bound to its own daemon; the same credential reuses it", async () => {
+  const { started, queries, runtime } = fakeDaemonRuntime();
+  __setBridgeInternals({ daemonRuntime: runtime });
   try {
-    const { events, final } = await collect(streamQoder(MODEL, CTX, { ...FAST, apiKey: secret } as never));
-    assert.equal(final.stopReason, "error");
-    assert.match(final.errorMessage ?? "", /^SDK_DAEMON_CONFIGURATION_CONFLICT:/);
-    assert.ok(!final.errorMessage?.includes(secret));
-    assert.ok(!events.some(event => event.type === "toolcall_end"));
-    assert.equal(calls, 1);
+    for (const apiKey of ["pat-a", "pat-b", "pat-a", undefined, "qoder-local-session"]) {
+      const { final } = await collect(streamQoder(MODEL, CTX, { ...FAST, apiKey } as never));
+      assert.equal(final.stopReason, "stop", final.errorMessage);
+    }
+    assert.equal(started.length, 3);
+    assert.notDeepEqual(started[0]!.options.auth, started[1]!.options.auth);
+    assert.deepEqual(queries.map(q => started.findIndex(s => s.daemon === q.daemon)), [0, 1, 0, 2, 2]);
+    // The SDK rejects daemon-bound queries that also carry auth.
+    assert.ok(queries.every(q => !("auth" in q)));
   } finally { __setBridgeInternals({}); }
+});
+
+test("concurrent turns share one daemon start; a stopped daemon is replaced", async () => {
+  const { started, runtime } = fakeDaemonRuntime();
+  __setBridgeInternals({ daemonRuntime: runtime });
+  const turn = () => collect(streamQoder(MODEL, CTX, { ...FAST, apiKey: "pat" } as never));
+  try {
+    await Promise.all([turn(), turn()]);
+    assert.equal(started.length, 1);
+    started[0]!.daemon.state = "failed";
+    assert.equal((await turn()).final.stopReason, "stop");
+    assert.equal(started.length, 2);
+  } finally { __setBridgeInternals({}); }
+});
+
+test("a failed daemon start is redacted, not retried, and does not poison the next turn", async () => {
+  let fail = true;
+  const { started, queries, runtime } = fakeDaemonRuntime(async () => { if (fail) throw new Error("spawn failed for pat-secret"); });
+  __setBridgeInternals({ daemonRuntime: runtime });
+  const turn = () => collect(streamQoder(MODEL, CTX, { ...FAST, apiKey: "pat-secret" } as never));
+  try {
+    const { final } = await turn();
+    assert.equal(final.stopReason, "error");
+    assert.match(final.errorMessage ?? "", /spawn failed/);
+    assert.ok(!final.errorMessage?.includes("pat-secret"));
+    assert.equal(started.length, 1);
+    assert.equal(queries.length, 0);
+    fail = false;
+    assert.equal((await turn()).final.stopReason, "stop");
+  } finally { __setBridgeInternals({}); }
+});
+
+test("a hanging daemon start honours the silence bound and caller abort", async () => {
+  const { queries, runtime } = fakeDaemonRuntime(() => new Promise(() => {}));
+  __setBridgeInternals({ daemonRuntime: runtime });
+  try {
+    const timedOut = await collect(streamQoder(MODEL, CTX, { ...FAST, apiKey: "pat" } as never));
+    assert.match(timedOut.final.errorMessage ?? "", /TIMEOUT: Qoder daemon did not start/);
+    const controller = new AbortController();
+    const pending = collect(streamQoder(MODEL, CTX, { ...FAST, providerMessageTimeoutMs: 5_000, apiKey: "pat", signal: controller.signal } as never));
+    setTimeout(() => controller.abort(), 10);
+    assert.equal((await pending).final.stopReason, "aborted");
+    assert.equal(queries.length, 0);
+  } finally { __setBridgeInternals({}); }
+});
+
+test("quitting Pi stops every bridge daemon; other session changes keep them", async () => {
+  const { started, runtime } = fakeDaemonRuntime();
+  let stops = 0;
+  const start = async (options: unknown) => Object.assign(await runtime.start(options), { stop: async () => { stops++; } }) as never;
+  const handlers = new Map<string, (event: { type: string; reason: string }) => Promise<void>>();
+  qoderBridgeExtension({
+    registerProvider() {}, registerCommand() {},
+    on: (event: string, handler: never) => { handlers.set(event, handler); return () => {}; },
+  } as never);
+  __setBridgeInternals({ daemonRuntime: { ...runtime, start } });
+  const shutdown = (reason: string) => handlers.get("session_shutdown")!({ type: "session_shutdown", reason });
+  const turn = (apiKey: string) => collect(streamQoder(MODEL, CTX, { ...FAST, apiKey } as never));
+  try {
+    await turn("pat-a"); await turn("pat-b");
+    for (const reason of ["reload", "new", "resume", "fork"]) await shutdown(reason);
+    assert.equal(stops, 0);
+    await shutdown("quit");
+    assert.equal(stops, 2);
+    await turn("pat-a");
+    assert.equal(started.length, 3);
+  } finally { __setBridgeInternals({}); }
+});
+
+test("re-delivered compaction history is not treated as new output", async () => {
+  const replay = { ...assistantText("old history", "a0", "m0"), isVisibleInTranscriptOnly: true } as SDKMessage;
+  const { final } = await run([replay, assistantText("new answer"), resultMessage()]);
+  assert.deepEqual(final.content, [{ type: "text", text: "new answer" }]);
 });
 
 // --- structured SDK failure classification (query() / iterator throws) ---

@@ -9,11 +9,14 @@ import {
   accessToken,
   qodercliAuth,
   query,
+  startDaemon,
   CONTROL_REQUEST_TIMEOUT_CODE,
+  DEFAULT_RUNTIME_TRANSPORT,
   ControlRequestError,
   ModelPolicyTimeoutError,
   ProtocolVersionMismatchError,
   UnsupportedCliCapabilityError,
+  type Daemon,
   type SDKAgentsMdSizeWarningMessage,
   type SDKMessage,
   type SDKResultMessage,
@@ -217,24 +220,29 @@ interface QoderModelEntry {
   efforts?: Record<string, string>;
 }
 
-// Model list mirrors the ids reported by the local qodercli installation
-// (~/.qoder models catalog). maxTokens is capped at 65_536 because the
-// worker/runtime rejects higher values for SDK sessions.
+// Snapshot of the live SDK catalog (display names), last synced 2026-12-25 with
+// SDK 1.0.63. Drop retired names: the runtime silently runs unknown models as
+// Auto. maxTokens is capped at 65_536 because the worker/runtime rejects higher
+// values for SDK sessions; entries added since 1.0.56 use the 32_000 output
+// limit the catalog reported while it still published one.
 const QODER_MODELS: QoderModelEntry[] = [
+  { id: "Qwen4-Max", reasoning: true, contextWindow: 1_000_000, maxTokens: 32_000, efforts: { low: "low", high: "high", xhigh: "xhigh" } },
   { id: "Qwen3.8-Max", reasoning: true, contextWindow: 1_000_000, maxTokens: 65_536, efforts: { low: "low", medium: "medium", xhigh: "xhigh" } },
   { id: "Qwen3.8-Flash", reasoning: true, contextWindow: 1_000_000, maxTokens: 65_536, efforts: { low: "low", medium: "medium", xhigh: "xhigh" } },
-  { id: "Qwen3.7-Max", reasoning: true, contextWindow: 1_000_000, maxTokens: 65_536 },
-  { id: "Qwen3.7-Plus", reasoning: true, contextWindow: 1_000_000, maxTokens: 65_536 },
-  { id: "Kimi-K3", reasoning: true, contextWindow: 1_000_000, maxTokens: 65_536, efforts: { low: "low", high: "high", max: "max" } },
-  { id: "Kimi-K2.8-Preview", reasoning: true, contextWindow: 1_000_000, maxTokens: 65_536, efforts: { low: "low", high: "high", max: "max" } },
+  { id: "Kimi-K3.1-Pro", reasoning: true, contextWindow: 1_000_000, maxTokens: 32_000, efforts: { low: "low", high: "high", max: "max" } },
+  { id: "Kimi-K3.2-Flash", reasoning: true, contextWindow: 1_000_000, maxTokens: 32_000, efforts: { low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: "max" } },
+  { id: "GLM-5.4", reasoning: true, contextWindow: 1_000_000, maxTokens: 32_000, efforts: { low: "low", high: "high", max: "max" } },
   { id: "GLM-5.3", reasoning: true, contextWindow: 1_000_000, maxTokens: 65_536, efforts: { low: "low", high: "high", max: "max" } },
   { id: "GLM-5.3-Flash", reasoning: true, contextWindow: 1_000_000, maxTokens: 65_536, efforts: { high: "high", max: "max" } },
   { id: "DeepSeek-V4-Pro", reasoning: true, contextWindow: 1_000_000, maxTokens: 32_000, efforts: { high: "high", max: "max" } },
   { id: "DeepSeek-Flash", reasoning: true, contextWindow: 1_000_000, maxTokens: 32_000, efforts: { low: "low", high: "high", max: "max" } },
-  { id: "MiniMax-M3", reasoning: false, contextWindow: 1_000_000, maxTokens: 65_536 },
+  { id: "MiniMax-M4", reasoning: true, contextWindow: 1_000_000, maxTokens: 32_000, efforts: { low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: "max" } },
+  { id: "MiniMax-M3.1-Flash", reasoning: true, contextWindow: 1_000_000, maxTokens: 32_000, efforts: { low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: "max" } },
+  { id: "Step-5", reasoning: true, contextWindow: 1_000_000, maxTokens: 32_000, efforts: { low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: "max" } },
+  { id: "MiMo-V2.6-Pro", reasoning: true, contextWindow: 1_000_000, maxTokens: 32_000, efforts: { low: "low", medium: "medium", high: "high" } },
   { id: "Auto", reasoning: true, contextWindow: 1_000_000, maxTokens: 65_536 },
   { id: "Ultimate", reasoning: true, contextWindow: 1_000_000, maxTokens: 65_536, efforts: { low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: "max" } },
-  { id: "Performance", reasoning: true, contextWindow: 1_000_000, maxTokens: 65_536, efforts: { low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: "max" } },
+  { id: "Fast", reasoning: false, contextWindow: 1_000_000, maxTokens: 32_000 },
   { id: "Efficient", reasoning: false, contextWindow: 200_000, maxTokens: 65_536 },
   { id: "Sonus", reasoning: true, contextWindow: 200_000, maxTokens: 65_536, efforts: { low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: "max" } },
   { id: "Cantus", reasoning: true, contextWindow: 200_000, maxTokens: 65_536, efforts: { low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: "max" } },
@@ -935,8 +943,60 @@ export type BridgeState = (typeof BRIDGE_STATE)[keyof typeof BRIDGE_STATE];
 
 type QueryLike = AsyncIterable<SDKMessage> & { close(): Promise<void> };
 
+type QueryParams = Parameters<typeof query>[0];
+type QueryAuth = NonNullable<NonNullable<QueryParams["options"]>["auth"]>;
+type StartDaemon = (options: Parameters<typeof startDaemon>[0]) => Promise<Daemon>;
+
+// Since SDK 1.0.63 the default query() route reuses whichever daemon is ready
+// and silently ignores the query's own auth (1.0.59 rejected the mismatch).
+// The bridge therefore starts one daemon per credential and binds each query
+// to it explicitly, so a request can never run on a previous account.
+// The registry lives on globalThis so Pi's /reload keeps using running daemons;
+// it is keyed by the start function because a Daemon handle is only valid for
+// the SDK instance that created it. Credentials are stored only as digests.
+type DaemonEntry = { daemon?: Daemon; ready: Promise<Daemon> };
+const DAEMON_REGISTRY = Symbol.for("pi-qoder-agent-sdk-bridge.daemons");
+
+/** Return the running daemon for this credential, starting one when needed. */
+export function daemonForCredential(credential: string, auth: QueryAuth, start: StartDaemon = startDaemon): Promise<Daemon> {
+  const store = globalThis as { [DAEMON_REGISTRY]?: WeakMap<StartDaemon, Map<string, DaemonEntry>> };
+  const registry = store[DAEMON_REGISTRY] ??= new WeakMap();
+  let daemons = registry.get(start);
+  if (!daemons) registry.set(start, daemons = new Map());
+  const key = createHash("sha256").update(credential).digest("hex");
+  const current = daemons.get(key);
+  // No resolved daemon yet means startup is in flight: join it.
+  if (current && (!current.daemon || current.daemon.state === "ready")) return current.ready;
+  const entry: DaemonEntry = {
+    ready: start({ auth, launchMode: DEFAULT_RUNTIME_TRANSPORT }).then(
+      (daemon) => entry.daemon = daemon,
+      (error) => {
+        // A failed start must not poison later turns.
+        if (daemons.get(key) === entry) daemons.delete(key);
+        throw error;
+      },
+    ),
+  };
+  daemons.set(key, entry);
+  return entry.ready;
+}
+
+/** Stop every daemon the bridge started. A running daemon keeps Node alive, so
+ *  one-shot runs (`pi -p`) would otherwise never exit. */
+export async function stopBridgeDaemons(start: StartDaemon = startDaemon): Promise<void> {
+  const store = globalThis as { [DAEMON_REGISTRY]?: WeakMap<StartDaemon, Map<string, DaemonEntry>> };
+  const daemons = store[DAEMON_REGISTRY]?.get(start);
+  if (!daemons) return;
+  const entries = [...daemons.values()];
+  daemons.clear();
+  await Promise.allSettled(entries.map(async (entry) => (await entry.ready).stop()));
+}
+
 interface BridgeInternals {
-  queryFactory?: (params: Parameters<typeof query>[0]) => QueryLike;
+  /** Replaces query() entirely; receives auth instead of a bound daemon. */
+  queryFactory?: (params: QueryParams) => QueryLike;
+  /** Replaces daemon startup and query() while keeping credential binding. */
+  daemonRuntime?: { start: StartDaemon; query: (params: QueryParams) => QueryLike };
   onState?: (state: BridgeState) => void;
   /** Test hook: receives the same diagnostic events as options.onDiagnostic. */
   onDiagnostic?: (event: QoderBridgeDiagnosticEvent) => void;
@@ -947,6 +1007,7 @@ const internals: BridgeInternals = {};
 /** Test seam: swap the SDK query factory / observe state. Not part of the public API. */
 export function __setBridgeInternals(patch: BridgeInternals): void {
   internals.queryFactory = patch.queryFactory;
+  internals.daemonRuntime = patch.daemonRuntime;
   internals.onState = patch.onState;
   internals.onDiagnostic = patch.onDiagnostic;
 }
@@ -1033,8 +1094,6 @@ export const SDK_ERROR_CODE = {
   CONTROL_REQUEST_REJECTED: "SDK_CONTROL_REQUEST_REJECTED",
   /** The resolveModel callback did not return within resolveModelTimeoutMs. */
   MODEL_POLICY_TIMEOUT: "SDK_MODEL_POLICY_TIMEOUT",
-  /** The shared daemon cannot reuse different authentication or launch settings. */
-  DAEMON_CONFIGURATION_CONFLICT: "SDK_DAEMON_CONFIGURATION_CONFLICT",
   /** Terminal result reports agent termination via a hook (terminal_reason=hook_stopped). */
   HOOK_STOPPED: "SDK_HOOK_STOPPED",
   /** Terminal result carried a non-success subtype or is_error. */
@@ -1099,8 +1158,6 @@ function classifySdkError(error: Error): { code: string; retryable?: boolean } {
   if (error instanceof ProtocolVersionMismatchError) return { code: SDK_ERROR_CODE.PROTOCOL_VERSION_MISMATCH };
   if (error instanceof UnsupportedCliCapabilityError) return { code: SDK_ERROR_CODE.UNSUPPORTED_CLI_CAPABILITY };
   if (error instanceof ModelPolicyTimeoutError) return { code: SDK_ERROR_CODE.MODEL_POLICY_TIMEOUT };
-  // SDK 1.0.59 does not export this class from its public entrypoint.
-  if (error.name === "DaemonConfigurationConflictError") return { code: SDK_ERROR_CODE.DAEMON_CONFIGURATION_CONFLICT };
   return { code: "SDK_ERROR" };
 }
 
@@ -1298,7 +1355,10 @@ export function streamQoder(
 
       const resolvedKey = options?.apiKey;
       const auth = resolvedKey && resolvedKey !== LOCAL_AUTH ? accessToken(resolvedKey) : qodercliAuth();
-      const makeQuery = internals.queryFactory ?? ((params: Parameters<typeof query>[0]) => query(params) as unknown as QueryLike);
+      const abortPromise = new Promise<never>((_, reject) => {
+        controller.signal.addEventListener("abort", () => reject(Object.assign(new Error("Qoder stream aborted"), { name: "AbortError" })), { once: true });
+      });
+      abortPromise.catch(() => {}); // may settle while nothing is racing it
       // System-role entries are deliberately excluded from the serialized
       // history handed to query(): the current system prompt is supplied
       // once via options.systemPrompt (bridgeSystemPrompt), so re-sending it
@@ -1313,16 +1373,15 @@ export function streamQoder(
         options: { cwd: process.cwd(), model: model.id, systemPrompt, tools: [], permissionMode: "default", maxTurns: 1, persistSession: false, maxTokens: options?.maxTokens ?? model.maxTokens, reasoning: options?.reasoning },
       });
       for (const message of history) if (message.role === "tool_result") debug("tool_result", message);
-      q = makeQuery({
+      const params: QueryParams = {
         prompt: `PI_CONVERSATION_JSON=${JSON.stringify(history)}`,
         options: {
-          auth,
           cwd: process.cwd(),
           model: model.id,
           systemPrompt,
           tools: [],
-          disallowedTools: ["Read", "Write", "Edit", "Bash", "Glob", "Grep", "WebFetch", "WebSearch", "Agent", "Skill"],
-          // Shared-daemon queries reject dontAsk in SDK 1.0.59. Do not
+          disallowedTools: ["Read", "Write", "Edit", "Bash", "Glob", "Grep", "WebFetch", "WebSearch", "Agent", "Skill", "ImageUnderstand"],
+          // Daemon-backed queries reject dontAsk since SDK 1.0.59. Do not
           // replace it with bypassPermissions: deny SDK permission requests.
           // This callback is defense in depth, not ambient execution proof.
           permissionMode: "default",
@@ -1340,7 +1399,24 @@ export function streamQoder(
           persistSession: false,
           abortController: controller,
         },
-      });
+      };
+      if (internals.queryFactory) {
+        q = internals.queryFactory({ ...params, options: { ...params.options, auth } });
+      } else {
+        const runtime = internals.daemonRuntime ?? { start: startDaemon, query: (p: QueryParams) => query(p) as unknown as QueryLike };
+        // Daemon startup counts as provider silence: same bound, same class.
+        const bound = perMessageBound();
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        let daemon: Daemon;
+        try {
+          daemon = await Promise.race([
+            daemonForCredential(resolvedKey || LOCAL_AUTH, auth, runtime.start),
+            new Promise<never>((_, reject) => { timer = setTimeout(() => reject(timeoutError(`Qoder daemon did not start within ${bound}ms`)), Math.max(1, bound)); }),
+            abortPromise,
+          ]);
+        } finally { clearTimeout(timer); }
+        q = runtime.query({ ...params, options: { ...params.options, daemon } });
+      }
 
       // Per-query assembly state. Nothing survives across streamQoder calls,
       // so continuation turns can never inherit leftover buffers.
@@ -1359,9 +1435,6 @@ export function streamQoder(
       const seenUuids = new Map<string, string>();
       const finalSnapshots = new Map<string, string>();
       const iterator = q[Symbol.asyncIterator]();
-      const abortPromise = new Promise<never>((_, reject) => {
-        controller.signal.addEventListener("abort", () => reject(Object.assign(new Error("Qoder stream aborted"), { name: "AbortError" })), { once: true });
-      });
 
       // The SDK normally ends its iterator after the transport closes. The
       // observed failure mode is the iterator never resolving `next()` again
@@ -1462,6 +1535,11 @@ export function streamQoder(
             continue;
           }
           seenUuids.set(messageUuid, messageDigest);
+        }
+        // SDK 1.0.63 marks re-delivered compaction history: not new output.
+        if (message.type === "assistant" && message.isVisibleInTranscriptOnly) {
+          emitDiagnostic("transcript_replay", { seq: rawSeq, uuid: messageUuid, action: "ignored" });
+          continue;
         }
         const emittedModelContent = message.type === "assistant" && message.message?.content?.some(block =>
           block.type === "tool_use" || block.type === "text" && typeof block.text === "string" && block.text.length > 0 || block.type === "thinking" && typeof block.thinking === "string" && block.thinking.length > 0);
@@ -1890,6 +1968,11 @@ export default function qoderBridgeExtension(pi: ExtensionAPI): void {
   });
 
   pi.registerProvider(provider);
+
+  // reload/new/resume/fork keep the process, and therefore the daemons, running.
+  pi.on("session_shutdown", async (event) => {
+    if (event.reason === "quit") await stopBridgeDaemons(internals.daemonRuntime?.start);
+  });
 
   pi.registerCommand("qoder-bridge-setup", {
     description: "Guide Qoder CLI installation (installs only after explicit Yes)",

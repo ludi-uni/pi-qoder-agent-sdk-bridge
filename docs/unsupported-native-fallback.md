@@ -71,3 +71,7 @@ debug有効時、pre-query gateは `native_fallback_blocked` を記録する。S
 `SDK executor=0 AND Pi executor=1` とPi approval→existing continuationの証明が未成立のため、**READY_FOR_USE=NO**。pre-query gateのquery count=0／tool emission=0はT14成功ではない。
 
 再開条件は、SDK提供元がsupportedなrequest-only boundaryとambient execution closureを示すこと。その契約を再監査してcapabilityを個別に昇格し、Pi approval／execution／continuationを実際の統合境界で検証するまではfallbackを有効化しない。未確認defer、worker interception、SDK内部変更、JSON修復、別queryによる自動救済を導入しない。
+
+## SDK 1.0.63
+
+依存SDKを1.0.63、Workerを1.2.0へ更新した。全capabilityはUNVERIFIEDのままで、起動前gateと3件のskipを維持する。`tools: []`でも`ImageUnderstand`が新たに登録されたため拒否リストへ追加した。`mcp_call` / `mcp_get` / `mcp_list`の登録は残る。詳細は `docs/sdk-update.md` の `sdk_1_0_63_update` を参照。

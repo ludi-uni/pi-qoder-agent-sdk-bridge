@@ -134,7 +134,7 @@ test("CLI browser login launches the CLI and waits for its own saved session", a
 
 test("PAT login opens the official creation page and stores the entered token", async () => {
   let provider: Provider | undefined;
-  qoderBridgeExtension({ registerProvider: (entry: Provider) => { provider = entry; }, registerCommand: () => {} } as unknown as ExtensionAPI);
+  qoderBridgeExtension({ registerProvider: (entry: Provider) => { provider = entry; }, registerCommand: () => {}, on: () => () => {} } as unknown as ExtensionAPI);
   assert.ok(provider);
   const login = provider.auth?.apiKey?.login;
   assert.ok(login);
@@ -160,7 +160,7 @@ test("PAT login opens the official creation page and stores the entered token", 
 // intentional zero placeholders — no dynamic catalog or rate change here.
 test("provider registration exposes DeepSeek models at the SDK 1.0.56 32k output bound", () => {
   let provider: Provider | undefined;
-  qoderBridgeExtension({ registerProvider: (entry: Provider) => { provider = entry; }, registerCommand: () => {} } as unknown as ExtensionAPI);
+  qoderBridgeExtension({ registerProvider: (entry: Provider) => { provider = entry; }, registerCommand: () => {}, on: () => () => {} } as unknown as ExtensionAPI);
   assert.ok(provider);
   const byId = new Map(provider.getModels().map((entry) => [entry.id, entry]));
   const pro = byId.get("DeepSeek-V4-Pro") as Model<Api> | undefined;
@@ -177,6 +177,17 @@ test("provider registration exposes DeepSeek models at the SDK 1.0.56 32k output
   assert.deepEqual(flash.thinkingLevelMap, { low: "low", high: "high", max: "max" });
   // Unrelated catalog entries are untouched by the DeepSeek bound update.
   assert.ok(byId.has("Qwen3.8-Max"));
+});
+
+test("the model list matches the SDK 1.0.63 live catalog snapshot", () => {
+  let provider: Provider | undefined;
+  qoderBridgeExtension({ registerProvider: (entry: Provider) => { provider = entry; }, registerCommand: () => {}, on: () => () => {} } as unknown as ExtensionAPI);
+  // Retired names must not linger: the runtime silently runs them as Auto.
+  assert.deepEqual(provider!.getModels().map((entry) => entry.id).sort(), [
+    "Auto", "Cantus", "DeepSeek-Flash", "DeepSeek-V4-Pro", "Efficient", "Fast", "GLM-5.3", "GLM-5.3-Flash", "GLM-5.4",
+    "Kimi-K3.1-Pro", "Kimi-K3.2-Flash", "MiMo-V2.6-Pro", "MiniMax-M3.1-Flash", "MiniMax-M4", "Qwen3.8-Flash", "Qwen3.8-Max",
+    "Qwen4-Max", "Sonus", "Step-5", "Ultimate",
+  ]);
 });
 
 test("parseToolCalls extracts a single envelope", () => {

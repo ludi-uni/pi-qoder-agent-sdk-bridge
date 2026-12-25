@@ -1,4 +1,4 @@
-# Qoder Agent SDK 更新記録（1.0.51 / 1.0.56 / 1.0.59）
+# Qoder Agent SDK 更新記録（1.0.51 / 1.0.56 / 1.0.59 / 1.0.63）
 
 ## 背景
 
@@ -358,3 +358,37 @@ npm registryの`latest`を確認し、作業開始時のSDK **1.0.56→1.0.59**�
 原証拠（ignored）: `test-artifacts/sdk-1059-deepseek-live/verification-summary.json`、`case-DeepSeek-Flash-{basic,sequential,batch}-*.json`、`catalog-result.json`、親監査`parent-audit.json`。
 
 **結論：初期化・catalog取得・有限timeout・session/daemon終了は動作したが、モデル応答を受信できず、未対応だった逐次／batch／ENOENT回復が正常化したとは確認できない。** 追加の長時間推論や期限延長は行わず、失敗証拠を保存して停止した。
+
+## sdk_1_0_63_update
+
+2026-12-25、SDK **1.0.59→1.0.63**（Worker/CLI 1.1.83→**1.2.0**）、Pi（pi-ai / pi-coding-agent）1.3.0→1.11.0、`@types/node` 26.6.12、`tsx` 4.23.16、`typescript` 7.1.2へ更新した。1.0.58以降は公式リリースノートに記載がないため、以下は配布物の差分と実測による。
+
+### 影響のある変更と対応
+
+| SDKの変更 | 対応 |
+|---|---|
+| 既定経路はreadyなdaemonを再利用し、queryの`auth`等を**黙って無視**する。`DaemonConfigurationConflictError`は廃止 | 認証情報ごとに`startDaemon()`し、`options.daemon`で束縛する。PAT変更後に旧アカウントで送信されることを防ぐ。発生し得なくなった`SDK_DAEMON_CONFIGURATION_CONFLICT`は削除 |
+| `startDaemon()`のlaunchMode既定値は`process` | 従来と同じ`DEFAULT_RUNTIME_TRANSPORT`（worker）を明示 |
+| `tools: []`でも`ImageUnderstand`がinitに登録される | `disallowedTools`へ追加し、登録が消えることを確認 |
+| 圧縮履歴の再送を示す`isVisibleInTranscriptOnly`を追加 | 該当assistantメッセージを新規出力として扱わない |
+
+- daemonの起動待ちにも、従来の無応答上限・全体期限・abortを適用する。起動失敗は自動再試行せず、次のturnで起動し直す。
+- 稼働中のdaemonはNodeプロセスを終了させない（1.0.59でも同様）。`pi -p`が終了しなかったため、`session_shutdown`の`quit`で停止する。`reload`/`new`/`resume`/`fork`では維持する。
+- CLIログインは1つの認証情報として扱う。CLI側で別アカウントへ切り替えた場合はPiの再起動が必要。
+
+### verification
+
+- `npm run typecheck`通過。`npm test`: 263成功・失敗0・3 skip（計266）。
+- 実Worker 1.2.0（推論なし）: 認証別daemonの並立と共有、init（protocol 1.5.0）、`mcp_*`3件のみの登録、Pi 1.11.0の`-p`終了、Workerプロセスの残留なしを確認。
+- `pi -p "hi"`を3回実行した。ログを確認した1回は`queued`のまま40秒で打ち切り、応答は受信していない。**モデル応答とtool往復は1.0.63で未検証**。
+- 証跡（ignored）: `test-artifacts/sdk-1063-live/`。
+
+### モデル一覧の同期
+
+静的一覧をlive catalog（20件）の表示名に合わせた。推論なしのinitで、20件すべてが指定した名前のまま解決されることを確認した。
+
+- 追加: Fast、Qwen4-Max、Step-5、GLM-5.4、Kimi-K3.1-Pro、Kimi-K3.2-Flash、MiniMax-M4、MiniMax-M3.1-Flash、MiMo-V2.6-Pro
+- 削除: Performance、Qwen3.7-Max、Qwen3.7-Plus、Kimi-K3、Kimi-K2.8-Preview、MiniMax-M3。catalogにない名前はエラーにならず**Autoとして解決される**（Performance / Qwen3.7-Max / Kimi-K3 / 架空名で確認）ため、残さない。
+- effortはcatalogの値。現在のcatalogは出力上限を返さないため、追加分は1.0.56までのcatalogが全モデルで報告した32000とした。既存行の値は変更していない。
+- contextWindowは既存行と同じくcatalogの最大値（1000000）とした。catalogの既定値は200000で、長い文脈での実動作は未検証。
+- 取得時、このアカウントでは全件`isEnabled=false`だった。

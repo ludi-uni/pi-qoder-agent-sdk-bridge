@@ -4,6 +4,8 @@ Use Qoder models in [Pi](https://pi.dev/) through the **official Qoder Agent SDK
 
 > **Release status:** this checkout is version 0.6.0 (see `package.json`). Its npm publication status is not asserted here; confirm the version is actually published before using the npm install command below. `pi-qoder-bridge` is owned by another project, so this package uses the distinct name `pi-qoder-agent-sdk-bridge`.
 
+> **Not yet verified live:** with SDK 1.0.63, receiving a real model response and completing a tool round trip have only been tested against fixtures. Authentication, session startup, the model catalog, request queueing and error handling were checked against the live service; the test account (Free plan, no credits) was refused inference with HTTP 403.
+
 [日本語の導入ガイド](docs/ja/quickstart.md) · [Qoder SDK](https://docs.qoder.com/cli/sdk/overview) · [Third-party terms](THIRD_PARTY_NOTICES.md)
 
 ## Install (after the corresponding version is published to npm)

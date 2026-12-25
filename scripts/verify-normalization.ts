@@ -236,6 +236,8 @@ async function main(): Promise<void> {
   };
   await requireCanonicalTarget(spec.packageJsonPath, spec.packageJsonPath, root);
   await requireCanonicalTarget(spec.indexPath, spec.indexPath, root);
+  // Git-ignored, so absent in a fresh checkout; create it, then verify it is not redirected.
+  await mkdir(dirname(spec.sentinelPath), { recursive: true });
   await requireCanonicalTarget(dirname(spec.sentinelPath), dirname(spec.sentinelPath), root);
   const harnessPaths = {
     cli: resolve(root, "scripts/verify-normalization.ts"),
